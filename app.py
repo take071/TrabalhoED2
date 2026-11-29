@@ -13,9 +13,11 @@ Escopo da Etapa 1 (preservado integralmente):
 
 Escopo da Etapa 2 (integrado à Etapa 1):
 - Árvore B própria (estruturas/arvore_b.py) indexando ~1.000 clientes pelo ID.
+  A árvore guarda apenas o ID e um PONTEIRO (offset) para o registro; o registro
+  completo fica em arquivos/clientes.jsonl e é lido do disco sob demanda.
 - Cadastro, consulta por ID, listagem paginada e alteração de clientes.
 - Associação de eSIM e pacote de serviço ao cliente.
-- Persistência dos clientes em arquivos/clientes.json (pacotes em arquivos/pacotes.json).
+- Persistência dos clientes em arquivos/clientes.jsonl (pacotes em arquivos/pacotes.json).
 - Consulta integrada: Árvore B (cliente) x Tabela Hash (cobertura do país de destino).
 - Painel de instrumentação da Árvore B (altura, nós, divisões, caminho de busca).
 """
@@ -32,6 +34,7 @@ from geopy.geocoders import Nominatim
 
 from estruturas.tabela_hash import TabelaHash
 from estruturas.arvore_b import ArvoreB
+from estruturas.armazenamento_clientes import ArmazenamentoClientes
 
 app = Flask(__name__)
 app.secret_key = "globalsim-ed2-secret-key"
@@ -42,16 +45,21 @@ geolocator = Nominatim(user_agent="globalsim_app")
 # Caminhos de persistência (Etapas 1 e 2)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 PAISES_JSON_PATH = os.path.join(BASE_DIR, "arquivos", "paises.json")
-CLIENTES_JSON_PATH = os.path.join(BASE_DIR, "arquivos", "clientes.json")
+CLIENTES_JSON_PATH = os.path.join(BASE_DIR, "arquivos", "clientes.json")  # formato antigo (array JSON)
+CLIENTES_JSONL_PATH = os.path.join(BASE_DIR, "arquivos", "clientes.jsonl")  # registros, um por linha
 PACOTES_JSON_PATH = os.path.join(BASE_DIR, "arquivos", "pacotes.json")
 
 # Instância da Tabela Hash em memória (Etapa 1)
 tabela_paises = TabelaHash(capacidade_inicial=17)
 
 # Instância da Árvore B em memória (Etapa 2): chave = ID do cliente; grau mínimo t = 3
-# (cada nó guarda de 2 a 5 chaves, exceto a raiz, e possui até 6 filhos)
+# (cada nó guarda de 2 a 5 chaves, exceto a raiz, e possui até 6 filhos).
+# O valor associado a cada chave é o PONTEIRO (offset) do registro em clientes.jsonl.
 GRAU_MINIMO_ARVORE_B = 3
 arvore_clientes = ArvoreB(grau_minimo=GRAU_MINIMO_ARVORE_B)
+
+# Registros completos dos clientes, em disco (a árvore só guarda os ponteiros)
+armazenamento_clientes = ArmazenamentoClientes(CLIENTES_JSONL_PATH)
 
 # Catálogo de pacotes de serviço (lista carregada de arquivos/pacotes.json)
 pacotes = []
@@ -105,42 +113,29 @@ def carregar_pacotes():
 
 def carregar_clientes():
     """
-    Carrega arquivos/clientes.json para a Árvore B em memória (inserção um a um,
-    na ordem do arquivo). IDs duplicados ou inválidos são ignorados.
+    Monta o índice da Árvore B (ID -> ponteiro) varrendo arquivos/clientes.jsonl
+    uma única vez, em fluxo: os registros NÃO ficam na memória, só o ID e o offset.
+    A primeira ocorrência de um ID insere na árvore; ocorrências seguintes (versões
+    posteriores do mesmo cliente, geradas por alterações) apenas atualizam o ponteiro.
+    Linhas inválidas são ignoradas.
+    Na primeira execução, converte o antigo arquivos/clientes.json (array) para JSONL.
     """
-    if not os.path.exists(CLIENTES_JSON_PATH):
-        return
-    try:
-        with open(CLIENTES_JSON_PATH, "r", encoding="utf-8") as f:
-            dados = json.load(f)
-    except Exception as e:
-        print(f"Erro ao carregar dados de {CLIENTES_JSON_PATH}: {e}")
-        return
+    armazenamento_clientes.migrar_de_json_legado(CLIENTES_JSON_PATH)
 
     ignorados = 0
-    for item in dados:
+    for ponteiro, registro in armazenamento_clientes.varrer():
         try:
-            if not arvore_clientes.inserir(item["id"], item):
-                ignorados += 1
+            if registro is None:
+                raise ValueError("linha inválida")
+            cliente_id = registro["id"]
+            if arvore_clientes.contem(cliente_id):
+                arvore_clientes.atualizar(cliente_id, ponteiro)
+            else:
+                arvore_clientes.inserir(cliente_id, ponteiro)
         except (KeyError, TypeError, ValueError):
             ignorados += 1
     if ignorados:
-        print(f"Aviso: {ignorados} registro(s) de cliente ignorado(s) na carga (duplicados/inválidos).")
-
-
-def persistir_clientes():
-    """
-    Persiste a Árvore B em arquivos/clientes.json, na ordem de inserção.
-    Assim, ao reiniciar, a carga reconstrói exatamente a mesma árvore.
-    A gravação é atômica (arquivo temporário + os.replace).
-    """
-    temporario = CLIENTES_JSON_PATH + ".tmp"
-    try:
-        with open(temporario, "w", encoding="utf-8") as f:
-            json.dump(arvore_clientes.listar_em_ordem_de_insercao(), f, indent=2, ensure_ascii=False)
-        os.replace(temporario, CLIENTES_JSON_PATH)
-    except Exception as e:
-        print(f"Erro ao persistir dados em {CLIENTES_JSON_PATH}: {e}")
+        print(f"Aviso: {ignorados} registro(s) de cliente ignorado(s) na carga (inválidos).")
 
 
 # Carga inicial dos dados
@@ -169,10 +164,69 @@ def interpretar_id(texto):
     return None
 
 
+def buscar_cliente(cliente_id):
+    """
+    Busca na Árvore B o ponteiro do cliente e lê do disco SOMENTE esse registro.
+    Retorna o dict do cliente ou None. A instrumentação da busca fica em
+    arvore_clientes.ultima_busca.
+    """
+    ponteiro = arvore_clientes.buscar(cliente_id)
+    if ponteiro is None:
+        return None
+    return armazenamento_clientes.ler(ponteiro)
+
+
+def inserir_cliente(registro):
+    """Grava o novo cliente no arquivo e indexa o ponteiro na Árvore B (False se o ID já existe)."""
+    if arvore_clientes.contem(registro["id"]):
+        return False
+    ponteiro = armazenamento_clientes.anexar(registro)
+    return arvore_clientes.inserir(registro["id"], ponteiro)
+
+
+def atualizar_cliente(registro):
+    """
+    Grava a nova versão do cliente no arquivo (append) e aponta a Árvore B para ela.
+    A versão antiga permanece no arquivo, mas deixa de ser referenciada.
+    """
+    ponteiro = armazenamento_clientes.anexar(registro)
+    return arvore_clientes.atualizar(registro["id"], ponteiro)
+
+
+def iterar_clientes():
+    """Gerador: percorre a Árvore B em ordem de ID e lê cada registro do disco sob demanda."""
+    return armazenamento_clientes.ler_varios(arvore_clientes.listar_todos())
+
+
+def selecionar_ponteiros(campo, termo, status):
+    """
+    Aplica os filtros da listagem e retorna apenas a lista de PONTEIROS dos clientes
+    que passam. O filtro por ID usa só as chaves da árvore (sem ler o disco); os
+    demais filtros leem os registros em fluxo, um por vez, sem acumulá-los.
+    """
+    itens = arvore_clientes.listar_itens()  # [(id, ponteiro)] em ordem de ID
+    if termo and campo == "id":
+        itens = [(cid, p) for cid, p in itens if termo in str(cid)]
+
+    ponteiros = [p for _, p in itens]
+    precisa_ler = bool(termo and campo != "id") or status in STATUS_VALIDOS
+    if not precisa_ler:
+        return ponteiros
+
+    selecionados = []
+    for ponteiro, cliente in zip(ponteiros, armazenamento_clientes.ler_varios(ponteiros)):
+        if termo and campo != "id" and termo not in (cliente.get(campo) or "").lower():
+            continue
+        if status in STATUS_VALIDOS and cliente["status"] != status:
+            continue
+        selecionados.append(ponteiro)
+    return selecionados
+
+
 def esims_em_uso(ignorar_id=None):
     """Conjunto de eSIMs já associados a clientes (garante unicidade do eSIM)."""
     return {
-        c["esim"] for c in arvore_clientes.listar_todos()
+        c["esim"] for c in iterar_clientes()
         if c.get("esim") and c["id"] != ignorar_id
     }
 
@@ -459,7 +513,7 @@ def clientes():
         if id_numerico is None:
             busca = {"id": id_buscado, "invalido": True, "cliente": None, "instrumentacao": None}
         else:
-            cliente = arvore_clientes.buscar(id_numerico)
+            cliente = buscar_cliente(id_numerico)
             busca = {
                 "id": id_numerico,
                 "invalido": False,
@@ -467,21 +521,11 @@ def clientes():
                 "instrumentacao": arvore_clientes.ultima_busca,
             }
 
-    lista = arvore_clientes.listar_todos()
-    if termo:
-        if campo == "id":
-            lista = [c for c in lista if termo in str(c["id"])]
-        elif campo == "nome":
-            lista = [c for c in lista if termo in c["nome"].lower()]
-        elif campo == "email":
-            lista = [c for c in lista if termo in c["email"].lower()]
-        elif campo == "esim":
-            lista = [c for c in lista if termo in (c.get("esim") or "").lower()]
+    # Só ponteiros (inteiros) são filtrados e paginados; o disco é lido apenas
+    # para os registros da página exibida.
+    ponteiros = selecionar_ponteiros(campo, termo, status)
 
-    if status in STATUS_VALIDOS:
-        lista = [c for c in lista if c["status"] == status]
-
-    total_filtrado = len(lista)
+    total_filtrado = len(ponteiros)
     total_paginas = max(1, math.ceil(total_filtrado / CLIENTES_POR_PAGINA))
     try:
         pagina = int(request.args.get("pagina", 1))
@@ -493,7 +537,7 @@ def clientes():
     return render_template(
         "clientes.html",
         busca=busca,
-        clientes=lista[inicio:inicio + CLIENTES_POR_PAGINA],
+        clientes=list(armazenamento_clientes.ler_varios(ponteiros[inicio:inicio + CLIENTES_POR_PAGINA])),
         total_filtrado=total_filtrado,
         total_geral=len(arvore_clientes),
         pagina=pagina,
@@ -546,7 +590,7 @@ def cadastrar_cliente():
         esim = gerar_esim(esims_em_uso())
         status = "ativo"
 
-    arvore_clientes.inserir(cliente_id, {
+    inserir_cliente({
         "id": cliente_id,
         "nome": nome,
         "email": email,
@@ -554,7 +598,6 @@ def cadastrar_cliente():
         "pacote": pacote_codigo,
         "status": status,
     })
-    persistir_clientes()
 
     divisoes = arvore_clientes.ultima_insercao["divisoes"]
     complemento = f" A inserção provocou {divisoes} divisão(ões) de nó." if divisoes else ""
@@ -565,7 +608,7 @@ def cadastrar_cliente():
 @app.route("/clientes/<int:cliente_id>/editar", methods=["POST"])
 def editar_cliente(cliente_id):
     """Altera nome, e-mail e status de um cliente existente na Árvore B."""
-    cliente = arvore_clientes.buscar(cliente_id)
+    cliente = buscar_cliente(cliente_id)
     if cliente is None:
         flash(f"Cliente com ID {cliente_id} não encontrado.", "danger")
         return redirect(url_for("clientes"))
@@ -585,8 +628,7 @@ def editar_cliente(cliente_id):
         return redirect(url_for("clientes", id=cliente_id))
 
     atualizado = dict(cliente, nome=nome, email=email, status=status)
-    arvore_clientes.atualizar(cliente_id, atualizado)
-    persistir_clientes()
+    atualizar_cliente(atualizado)
     flash(f"Dados do cliente {cliente_id} ({nome}) atualizados com sucesso!", "success")
     return redirect(url_for("clientes", id=cliente_id))
 
@@ -596,7 +638,7 @@ def associar_cliente(cliente_id):
     """
     Associa um eSIM e um pacote de serviço ao cliente na Árvore B e persiste no JSON.
     """
-    cliente = arvore_clientes.buscar(cliente_id)
+    cliente = buscar_cliente(cliente_id)
     if cliente is None:
         flash(f"Cliente com ID {cliente_id} não encontrado.", "danger")
         return redirect(url_for("clientes"))
@@ -621,8 +663,7 @@ def associar_cliente(cliente_id):
 
     novo_status = "ativo" if cliente["status"] == "pendente" else cliente["status"]
     atualizado = dict(cliente, esim=esim, pacote=pacote["codigo"], status=novo_status)
-    arvore_clientes.atualizar(cliente_id, atualizado)
-    persistir_clientes()
+    atualizar_cliente(atualizado)
     flash(f"{esim} e o pacote {pacote['nome']} foram associados ao cliente {cliente_id}.", "success")
     return redirect(url_for("clientes", id=cliente_id))
 
@@ -644,7 +685,7 @@ def arvore_b():
         if id_numerico is None:
             busca = {"id": id_buscado, "invalido": True}
         else:
-            cliente = arvore_clientes.buscar(id_numerico)
+            cliente = buscar_cliente(id_numerico)
             busca = {
                 "id": id_numerico,
                 "invalido": False,
@@ -710,7 +751,7 @@ def consulta():
     resultado = None
     if cliente_raw and destino_raw:
         cliente_id = interpretar_id(cliente_raw)
-        cliente = arvore_clientes.buscar(cliente_id) if cliente_id else None
+        cliente = buscar_cliente(cliente_id) if cliente_id else None
         instrumentacao_arvore = arvore_clientes.ultima_busca if cliente_id else None
 
         pais = tabela_paises.buscar(destino_raw)
