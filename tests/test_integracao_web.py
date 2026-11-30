@@ -19,18 +19,19 @@ class TestRotasEtapa3(unittest.TestCase):
     def setUpClass(cls):
         cls.pasta = tempfile.mkdtemp()
         origem = os.path.dirname(globalsim.PAISES_JSON_PATH)
-        for nome in ("paises.json", "clientes.json", "pacotes.json", "rede.json"):
+        for nome in ("paises.json", "clientes.jsonl", "pacotes.json", "rede.json"):
             shutil.copy(os.path.join(origem, nome), cls.pasta)
-        cls.originais = (globalsim.PAISES_JSON_PATH, globalsim.CLIENTES_JSON_PATH,
-                         globalsim.REDE_JSON_PATH)
+        cls.originais = (globalsim.PAISES_JSON_PATH, globalsim.CLIENTES_JSONL_PATH,
+                         globalsim.armazenamento_clientes.caminho, globalsim.REDE_JSON_PATH)
         globalsim.PAISES_JSON_PATH = os.path.join(cls.pasta, "paises.json")
-        globalsim.CLIENTES_JSON_PATH = os.path.join(cls.pasta, "clientes.json")
+        globalsim.CLIENTES_JSONL_PATH = os.path.join(cls.pasta, "clientes.jsonl")
+        globalsim.armazenamento_clientes.caminho = globalsim.CLIENTES_JSONL_PATH
         globalsim.REDE_JSON_PATH = os.path.join(cls.pasta, "rede.json")
 
     @classmethod
     def tearDownClass(cls):
-        (globalsim.PAISES_JSON_PATH, globalsim.CLIENTES_JSON_PATH,
-         globalsim.REDE_JSON_PATH) = cls.originais
+        (globalsim.PAISES_JSON_PATH, globalsim.CLIENTES_JSONL_PATH,
+         globalsim.armazenamento_clientes.caminho, globalsim.REDE_JSON_PATH) = cls.originais
         shutil.rmtree(cls.pasta, ignore_errors=True)
 
     def setUp(self):

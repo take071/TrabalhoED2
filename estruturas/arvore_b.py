@@ -1,8 +1,11 @@
 """
 Objetivo:
 Implementar uma Árvore B própria para indexar os clientes (e seus eSIMs) da GlobalSIM.
-A chave de busca é o ID único do cliente (inteiro) e o valor é o registro completo
-do cliente (dict).
+A chave de busca é o ID único do cliente (inteiro). O valor associado à chave é um
+valor opaco para a árvore: na aplicação, é o PONTEIRO (offset no arquivo de dados)
+do registro do cliente, e não o registro em si. Assim a árvore funciona só como
+índice e o registro completo é lido do disco sob demanda (ver
+estruturas/armazenamento_clientes.py).
 
 Definição utilizada (grau mínimo t, conforme Cormen et al.):
 - Todo nó, exceto a raiz, possui no mínimo t - 1 chaves.
@@ -28,7 +31,7 @@ class NoB:
         self.id = id_no          # identificador apenas para visualização/instrumentação
         self.folha = folha
         self.chaves = []         # IDs de clientes, em ordem crescente
-        self.valores = []        # registros completos (mesmo índice de self.chaves)
+        self.valores = []        # valores opacos, ex.: ponteiros (mesmo índice de self.chaves)
         self.filhos = []         # len(filhos) == len(chaves) + 1 nos nós internos
 
 
@@ -108,10 +111,10 @@ class ArvoreB:
     # ------------------------------------------------------------------
     # Busca
     # ------------------------------------------------------------------
-    def buscar(self, chave) -> dict | None:
+    def buscar(self, chave):
         """
-        Recupera o registro do cliente pelo ID em O(t · log_t N).
-        Retorna o dicionário do cliente ou None se não existir.
+        Recupera o valor associado ao ID (na aplicação, o ponteiro do registro) em
+        O(t · log_t N). Retorna None se a chave não existir.
         Atualiza a instrumentação da última busca.
         """
         chave = self._normalizar_chave(chave)
@@ -137,9 +140,10 @@ class ArvoreB:
     # ------------------------------------------------------------------
     # Inserção
     # ------------------------------------------------------------------
-    def inserir(self, chave, valor: dict) -> bool:
+    def inserir(self, chave, valor) -> bool:
         """
-        Insere um novo cliente. Retorna False (sem alterar nada) se o ID já existir,
+        Insere um novo cliente (ID e valor associado, ex.: o ponteiro do registro).
+        Retorna False (sem alterar nada) se o ID já existir,
         pois o ID é único. Para alterar um registro existente, use `atualizar`.
         """
         chave = self._normalizar_chave(chave)
@@ -205,7 +209,7 @@ class ArvoreB:
             "nova_raiz": pai is self.raiz and len(pai.chaves) == 1,
         })
 
-    def _inserir_em_no_nao_cheio(self, no: NoB, chave: int, valor: dict) -> int:
+    def _inserir_em_no_nao_cheio(self, no: NoB, chave: int, valor) -> int:
         """Insere descendo a árvore; retorna a quantidade de nós adicionais visitados."""
         acessos = 0
 
@@ -238,9 +242,9 @@ class ArvoreB:
     # ------------------------------------------------------------------
     # Alteração
     # ------------------------------------------------------------------
-    def atualizar(self, chave, valor: dict) -> bool:
+    def atualizar(self, chave, valor) -> bool:
         """
-        Substitui o registro associado a um ID existente (a chave não muda, então
+        Substitui o valor associado a um ID existente (a chave não muda, então
         a estrutura da árvore permanece idêntica). Retorna False se o ID não existir.
         """
         chave = self._normalizar_chave(chave)
@@ -254,10 +258,27 @@ class ArvoreB:
     # Percurso e listagem
     # ------------------------------------------------------------------
     def listar_todos(self) -> list:
-        """Percurso em ordem: retorna todos os registros ordenados por ID."""
+        """Percurso em ordem: retorna todos os valores ordenados por ID."""
         resultado = []
         self._em_ordem(self.raiz, resultado)
         return resultado
+
+    def listar_itens(self) -> list:
+        """
+        Percurso em ordem: retorna a lista de pares (chave, valor) ordenada por ID.
+        Permite filtrar por ID sem tocar nos registros do disco.
+        """
+        resultado = []
+        self._em_ordem_itens(self.raiz, resultado)
+        return resultado
+
+    def _em_ordem_itens(self, no: NoB, saida: list):
+        for i in range(len(no.chaves)):
+            if not no.folha:
+                self._em_ordem_itens(no.filhos[i], saida)
+            saida.append((no.chaves[i], no.valores[i]))
+        if not no.folha:
+            self._em_ordem_itens(no.filhos[-1], saida)
 
     def _em_ordem(self, no: NoB, saida: list):
         for i in range(len(no.chaves)):
@@ -269,8 +290,8 @@ class ArvoreB:
 
     def listar_em_ordem_de_insercao(self) -> list:
         """
-        Retorna os registros na ordem em que foram inseridos (utilizado na persistência).
-        Cada registro é recuperado pela própria árvore, sem alterar a instrumentação.
+        Retorna os valores na ordem em que as chaves foram inseridas.
+        Cada valor é recuperado pela própria árvore, sem alterar a instrumentação.
         """
         resultado = []
         for chave in self.ordem_insercao:
