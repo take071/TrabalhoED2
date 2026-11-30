@@ -33,6 +33,12 @@ import re
 import json
 import math
 import random
+import folium
+try:
+    from geopy.geocoders import Nominatim
+except ImportError:
+    Nominatim = None
+
 from flask import Flask, render_template, request, redirect, url_for, flash
 
 from estruturas.tabela_hash import TabelaHash
@@ -254,14 +260,128 @@ def pacote_cobre_regiao(pacote, regiao):
     """Um pacote cobre o destino se for Global ou da mesma região do país."""
     return pacote["regiao"] == "Global" or pacote["regiao"] == regiao
 
+# Coordenadas base (latitude, longitude) por código ISO de 2 letras
+COORDENADAS_PAISES = {
+    "BR": (-14.2350, -51.9253),
+    "US": (39.8283, -98.5795),
+    "CA": (56.1304, -106.3468),
+    "PT": (39.3999, -8.2245),
+    "ES": (40.4637, -3.7492),
+    "FR": (46.2276, 2.2137),
+    "IT": (41.8719, 12.5674),
+    "JP": (36.2048, 138.2529),
+    "AR": (-38.4161, -63.6167),
+    "CL": (-35.6751, -71.5430),
+    "CO": (4.5709, -74.2973),
+    "MX": (23.6345, -102.5528),
+    "DE": (51.1657, 10.4515),
+    "GB": (55.3781, -3.4360),
+    "UK": (55.3781, -3.4360),
+    "AU": (-25.2744, 133.7751),
+    "ZA": (-30.5595, 22.9375),
+    "CN": (35.8617, 104.1954),
+    "KR": (35.9078, 127.7669),
+    "IN": (20.5937, 78.9629),
+}
 
+_cache_coordenadas = dict(COORDENADAS_PAISES)
+
+
+def obter_coordenadas_pais(codigo, nome_pais):
+    """
+    Retorna (lat, lon) do país. Usa o dicionário/cache em memória primeiro e,
+    para países novos não mapeados, consulta o Nominatim (geopy) automaticamente.
+    """
+    codigo = (codigo or "").strip().upper()
+    if codigo in _cache_coordenadas:
+        return _cache_coordenadas[codigo]
+
+    if Nominatim is not None:
+        try:
+            geolocator = Nominatim(user_agent="globalsim_ed2_uneb", timeout=3)
+            local = geolocator.geocode(f"{nome_pais}, {codigo}") or geolocator.geocode(nome_pais)
+            if local:
+                coords = (local.latitude, local.longitude)
+                _cache_coordenadas[codigo] = coords
+                return coords
+        except Exception:
+            pass
+
+    return None
+
+
+def gerar_mapa_cobertura():
+    """
+    Gera dinamicamente o mapa interativo em Folium a partir dos países atuais
+    na Tabela Hash e das conexões do Grafo da rede internacional.
+    """
+    mapa = folium.Map(
+        location=[-14.2350, -51.9253],
+        zoom_start=4,
+        min_zoom=2,
+        max_bounds=True,
+        tiles="Esri.WorldStreetMap",
+        control_scale=False,
+    )
+    paises_ativos = tabela_paises.listar_todos()
+    coords_no_mapa = {}
+
+    for item in paises_ativos:
+        codigo = item["codigo"]
+        coords = obter_coordenadas_pais(codigo, item["pais"])
+        if not coords:
+            continue
+        coords_no_mapa[codigo] = coords
+
+        popup_html = (
+            f"<div style='font-family: Inter, sans-serif; min-width: 165px; color: #0f172a;'>"
+            f"<strong style='font-size: 13px;'>{item['pais']} ({codigo})</strong><br>"
+            f"<span style='font-size: 11px; color: #475569;'>Região: {item['regiao']}</span><br>"
+            f"<span style='font-size: 11px; color: #475569;'>Operadora: {item['operadora']}</span><br>"
+            f"<span style='display:inline-block; margin-top:4px; padding:1px 6px; border-radius:4px; "
+            f"background:#dbeafe; color:#1d4ed8; font-weight:600; font-size:11px;'>"
+            f"{item['tecnologia']} Ativo</span>"
+            f"</div>"
+        )
+
+        # Marcador com brilho ciano combinando com o tema da Home
+        folium.CircleMarker(
+            location=coords,
+            radius=7,
+            color="#00d2ff",
+            weight=2,
+            fill=True,
+            fill_color="#38bdf8",
+            fill_opacity=0.9,
+            tooltip=f"{item['pais']} ({codigo}) • {item['tecnologia']}",
+            popup=folium.Popup(popup_html, max_width=240),
+        ).add_to(mapa)
+
+    # Desenha as conexões do Grafo entre os países plotados no mapa
+    for u, v, latencia in grafo_rede.arestas():
+        if u in coords_no_mapa and v in coords_no_mapa:
+            folium.PolyLine(
+                locations=[coords_no_mapa[u], coords_no_mapa[v]],
+                color="#38bdf8",
+                weight=1.8,
+                opacity=0.55,
+                dash_array="5, 5",
+                tooltip=f"{u} ↔ {v} ({latencia} ms)",
+            ).add_to(mapa)
+
+    mapa.get_root().header.add_child(
+        folium.Element("<style>.leaflet-control-attribution { display: none !important; }</style>")
+    )
+
+    return mapa.get_root().render()
+    # Retorna o HTML completo do mapa para embutir em iframe responsivo
 # ==============================================================================
 # ROTAS DA ETAPA 1
 # ==============================================================================
 
 @app.route("/")
 def index():
-    """Página inicial do GlobalSIM com visão geral e atalhos rápidos."""
+    """Página inicial do GlobalSIM com visão geral, mapa dinâmico e atalhos rápidos."""
     metricas = tabela_paises.obter_metricas()
     metricas_arvore = arvore_clientes.obter_metricas()
     return render_template(
@@ -270,8 +390,8 @@ def index():
         metricas_arvore=metricas_arvore,
         metricas_grafo=grafo_rede.obter_metricas(),
         metricas_cache=cache_rotas.obter_metricas(),
+        mapa_html=gerar_mapa_cobertura(),
     )
-
 
 @app.route("/cobertura", methods=["GET", "POST"])
 def cobertura():
